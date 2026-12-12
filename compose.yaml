@@ -1,0 +1,35 @@
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gestorpro_deploy
+      POSTGRES_USER: gestorpro
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - dados-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gestorpro -d gestorpro_deploy"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  api:
+    build: .
+    image: gestorpro-api
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      DB_URL: jdbc:postgresql://db:5432/gestorpro_deploy
+      DB_USER: gestorpro
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      JAVA_TOOL_OPTIONS: -Xmx512m
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  dados-postgres:
