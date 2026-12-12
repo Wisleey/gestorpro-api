@@ -1,5 +1,10 @@
 FROM eclipse-temurin:21-jdk AS build
 WORKDIR /app
+# Sem unzip o mvnw pede o .tar.gz; na esteira o wget tenta IPv6 e a conexão cai na hora.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends unzip ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && printf 'inet4_only = on\n' >> /etc/wgetrc
 COPY mvnw .
 COPY .mvn .mvn
 COPY pom.xml .
