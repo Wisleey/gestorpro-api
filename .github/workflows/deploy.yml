@@ -1,0 +1,160 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Impede dois deploys ao mesmo tempo
+concurrency:
+  group: deploy-gestorpro
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      # Baixa o código com a planta e o Dockerfile
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      # Entra na AWS com as chaves guardadas nos Secrets
+      - name: Entrar na AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      # Cria ou atualiza a stack e segue em frente se nada mudou
+      - name: Montar a sala
+        run: |
+          aws cloudformation deploy \
+            --template-file infra.yaml \
+            --stack-name gestorpro \
+            --no-fail-on-empty-changeset
+
+      # Lê o IP e o ID da stack e deixa o IP no resumo da execução
+      - name: Ler o IP do servidor
+        run: |
+          IP=$(aws cloudformation describe-stacks \
+            --stack-name gestorpro \
+            --query "Stacks[0].Outputs[?OutputKey=='IpPublico'].OutputValue" \
+            --output text)
+          ID=$(aws cloudformation describe-stacks \
+            --stack-name gestorpro \
+            --query "Stacks[0].Outputs[?OutputKey=='IdDaInstancia'].OutputValue" \
+            --output text)
+          AZ=$(aws ec2 describe-instances \
+            --instance-ids "$ID" \
+            --query "Reservations[0].Instances[0].Placement.AvailabilityZone" \
+            --output text)
+          if [ -z "$IP" ] || [ "$IP" = "None" ] || [ -z "$ID" ] || [ "$ID" = "None" ]; then
+            echo "A stack não devolveu IpPublico e IdDaInstancia."
+            exit 1
+          fi
+          echo "IP=$IP" >> "$GITHUB_ENV"
+          echo "INSTANCE_ID=$ID" >> "$GITHUB_ENV"
+          echo "AZ=$AZ" >> "$GITHUB_ENV"
+          echo "IP público: $IP" >> "$GITHUB_STEP_SUMMARY"
+
+      # Constrói a imagem que vai rodar no servidor
+      - name: Construir a imagem
+        run: docker build -t gestorpro-api .
+
+      # Cria uma chave só desta execução e o comando que a libera antes do SSH
+      - name: Gerar a chave descartável
+        run: |
+          ssh-keygen -t ed25519 -f "$RUNNER_TEMP/ci_key" -N "" -q
+          cat > "$RUNNER_TEMP/conectar.sh" << 'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$INSTANCE_ID" \
+            --availability-zone "$AZ" \
+            --instance-os-user ec2-user \
+            --ssh-public-key "file://${SSH_KEY}.pub"
+          exec ssh -i "$SSH_KEY" \
+            -o StrictHostKeyChecking=accept-new \
+            -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" \
+            -o IdentitiesOnly=yes \
+            -o ConnectTimeout=15 \
+            -o ServerAliveInterval=30 \
+            "ec2-user@${IP}" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/conectar.sh"
+          echo "SSH_KEY=$RUNNER_TEMP/ci_key" >> "$GITHUB_ENV"
+          echo "SSH_KNOWN_HOSTS=$RUNNER_TEMP/known_hosts" >> "$GITHUB_ENV"
+
+      # No primeiro deploy a máquina ainda está instalando o Docker
+      - name: Esperar o Docker
+        run: |
+          limite=$((SECONDS + 300))
+          while [ "$SECONDS" -lt "$limite" ]; do
+            if "$RUNNER_TEMP/conectar.sh" "docker compose version && docker info" >/dev/null 2>&1; then
+              echo "Docker pronto no servidor."
+              exit 0
+            fi
+            echo "Docker ainda não está pronto. Nova tentativa em 10 segundos."
+            sleep 10
+          done
+          echo "Docker não ficou pronto em 5 minutos."
+          exit 1
+
+      # Manda a imagem pronta: save aqui, load no servidor
+      - name: Enviar a imagem
+        run: docker save gestorpro-api | "$RUNNER_TEMP/conectar.sh" "docker load"
+
+      # Manda o compose e o .env montado com os Secrets, sem gravar senha no repositório
+      - name: Enviar o compose e o .env
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          if [ -z "$DB_PASSWORD" ] || [ -z "$JWT_SECRET" ]; then
+            echo "Faltam os Secrets DB_PASSWORD e JWT_SECRET."
+            exit 1
+          fi
+          pasta="$RUNNER_TEMP/pacote"
+          mkdir -p "$pasta"
+          cp compose.yaml "$pasta/compose.yaml"
+          umask 077
+          printf 'DB_PASSWORD=%s\nJWT_SECRET=%s\n' "$DB_PASSWORD" "$JWT_SECRET" > "$pasta/.env"
+          "$RUNNER_TEMP/conectar.sh" "mkdir -p gestorpro"
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$INSTANCE_ID" \
+            --availability-zone "$AZ" \
+            --instance-os-user ec2-user \
+            --ssh-public-key "file://${SSH_KEY}.pub"
+          scp -i "$SSH_KEY" \
+            -o StrictHostKeyChecking=accept-new \
+            -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" \
+            -o IdentitiesOnly=yes \
+            "$pasta/compose.yaml" "$pasta/.env" \
+            "ec2-user@${IP}:gestorpro/"
+
+      # Sobe os containers sem rebuild e apaga só imagens sem nome
+      - name: Subir a aplicação
+        run: |
+          "$RUNNER_TEMP/conectar.sh" "cd gestorpro && docker compose up -d --no-build && docker image prune -f"
+
+      # 401 em /produtos significa que a API está no ar
+      - name: Esperar a API
+        run: |
+          codigo="000"
+          limite=$((SECONDS + 120))
+          while [ "$SECONDS" -lt "$limite" ]; do
+            codigo=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "http://${IP}:8080/produtos" || true)
+            if [ "$codigo" = "401" ]; then
+              echo "API no ar: http://${IP}:8080/produtos respondeu 401."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "A API não respondeu 401 em 2 minutos. Último código: ${codigo}."
+          "$RUNNER_TEMP/conectar.sh" "cd gestorpro && docker compose logs --no-color" || true
+          exit 1

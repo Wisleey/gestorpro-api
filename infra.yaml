@@ -1,0 +1,68 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Servidor EC2 do GestorPRO com Docker
+
+# Imagem mais recente do Amazon Linux 2023, lida do parâmetro público do SSM
+Parameters:
+  AmiAmazonLinux2023:
+    Type: "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>"
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # Libera entrada só nas portas 22 (SSH) e 8080 (API), de qualquer origem
+  GrupoDeSeguranca:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Libera SSH e a porta da API do GestorPRO
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 0.0.0.0/0
+
+  # Instância t3.small na rede padrão da conta, sem par de chaves
+  Servidor:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.small
+      ImageId: !Ref AmiAmazonLinux2023
+      SecurityGroupIds:
+        - !Ref GrupoDeSeguranca
+      # Disco raiz de 20 GB no tipo gp3
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+      # Nome da máquina no console da AWS
+      Tags:
+        - Key: Name
+          Value: gestorpro-servidor
+      # No primeiro boot instala Docker, o plugin Compose e cria 2 GB de swap
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -e
+          dnf install -y docker
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64" -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+          dd if=/dev/zero of=/swapfile bs=1M count=2048
+          chmod 600 /swapfile
+          mkswap /swapfile
+          swapon /swapfile
+          echo "/swapfile none swap sw 0 0" >> /etc/fstab
+
+# IP público e ID da instância
+Outputs:
+  IpPublico:
+    Description: IP público da instância
+    Value: !GetAtt Servidor.PublicIp
+  IdDaInstancia:
+    Description: ID da instância
+    Value: !Ref Servidor
